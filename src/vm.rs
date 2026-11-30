@@ -28,7 +28,8 @@ pub struct Spec {
     pub firecracker: PathBuf,
     pub kernel: PathBuf,
     pub base_rootfs: PathBuf, // cached image; cloned, never written
-    pub disk_bytes: u64,      // grow the clone to this size if larger
+    pub job_disk: Option<PathBuf>,
+    pub disk_bytes: u64, // grow the clone to this size if larger
     pub vcpus: u32,
     pub memory_mib: u32,
     pub tap: String,
@@ -81,9 +82,19 @@ pub fn boot(spec: &Spec) -> Result<Machine> {
     if !spec.dns.is_empty() {
         args.push(format!("ember.dns={}", spec.dns.join(",")));
     }
+    let mut drives = vec![
+        serde_json::json!({"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": true, "is_read_only": false}),
+    ];
+    if let Some(source) = &spec.job_disk {
+        let disk = spec.dir.join("job.ext4");
+        reflink(source, &disk).context("clone job disk (requires reflink support)")?;
+        drives.push(serde_json::json!({
+            "drive_id": "job", "path_on_host": disk, "is_root_device": false, "is_read_only": false
+        }));
+    }
     let cfg = serde_json::json!({
         "boot-source": {"kernel_image_path": spec.kernel, "boot_args": args.join(" ")},
-        "drives": [{"drive_id": "rootfs", "path_on_host": rootfs, "is_root_device": true, "is_read_only": false}],
+        "drives": drives,
         "machine-config": {"vcpu_count": spec.vcpus, "mem_size_mib": spec.memory_mib, "smt": false},
         "network-interfaces": [{"iface_id": "eth0", "host_dev_name": spec.tap, "guest_mac": spec.mac}],
         "vsock": {"guest_cid": 3, "uds_path": spec.vsock_path()},

@@ -84,6 +84,7 @@ fn meminfo_mib(key: &str) -> Option<u32> {
 struct Environment {
     id: String,
     image_ref: String,
+    job_disk: Option<PathBuf>,
     vcpus: u32,
     memory_mib: u32,
     disk_gib: u32,
@@ -350,6 +351,7 @@ impl Server {
             firecracker: cfg.firecracker.clone(),
             kernel: cfg.kernel.clone(),
             base_rootfs: img.rootfs.clone(),
+            job_disk: e.job_disk.clone(),
             disk_bytes: u64::from(e.disk_gib) << 30,
             vcpus: e.vcpus,
             memory_mib: e.memory_mib,
@@ -457,9 +459,18 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
             .find(|s| !s.is_empty())
             .cloned()
             .unwrap_or_default();
+        let job_disk = opts
+            .get("job_disk")
+            .map(|name| {
+                cfg.job_disks.get(name).cloned().ok_or_else(|| {
+                    Status::invalid_argument("job_disk must name an operator-configured disk")
+                })
+            })
+            .transpose()?;
         let e = Arc::new(Environment {
             id: id.clone(),
             image_ref,
+            job_disk,
             vcpus: int_option(opts, "vcpus", cfg.vcpus, 1, 32)?,
             memory_mib: int_option(opts, "memory_mib", cfg.memory_mib, 128, 1 << 20)?,
             disk_gib: int_option(opts, "disk_gib", cfg.disk_gib, 1, 1024)?,
@@ -824,6 +835,7 @@ mod tests {
         let cfg = Config {
             state_dir: dir.path().into(),
             memory_budget_mib: 8192,
+            job_disks: [("tools".to_string(), dir.path().join("tools.ext4"))].into(),
             ..Config::default()
         };
         (
@@ -834,13 +846,14 @@ mod tests {
 
     #[tokio::test]
     async fn create_defaults_and_options() {
-        let (s, _d) = server();
+        let (s, dir) = server();
         let resp = s
             .create(Request::new(CreateRequest {
                 label_arg: "docker.io/library/alpine:3.22".into(),
                 backend_options: [
                     ("vcpus".into(), "4".into()),
                     ("memory_mib".into(), "4096".into()),
+                    ("job_disk".into(), "tools".into()),
                 ]
                 .into(),
                 ..Default::default()
@@ -852,6 +865,10 @@ mod tests {
         assert_eq!(
             (e.image_ref.as_str(), e.vcpus, e.memory_mib),
             ("docker.io/library/alpine:3.22", 4, 4096)
+        );
+        assert_eq!(
+            e.job_disk.as_deref(),
+            Some(dir.path().join("tools.ext4").as_path())
         );
         assert_eq!(
             (resp.act_path.as_str(), resp.os.as_str()),
@@ -891,6 +908,10 @@ mod tests {
             },
             CreateRequest {
                 backend_options: [("memory_mib".into(), "1".into())].into(),
+                ..Default::default()
+            },
+            CreateRequest {
+                backend_options: [("job_disk".into(), "/etc/shadow".into())].into(),
                 ..Default::default()
             },
         ] {

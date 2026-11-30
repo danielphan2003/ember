@@ -64,6 +64,9 @@ enum Cmd {
         /// runs; `-` reads it from stdin.
         #[arg(long)]
         input: Option<String>,
+        /// Attach a private writable clone of a configured job disk as /dev/vdb.
+        #[arg(long)]
+        job_disk: Option<String>,
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -103,8 +106,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
             memory,
             quiet,
             input,
+            job_disk,
             command,
-        } => run(cfg, image, vcpus, memory, quiet, input, command).await,
+        } => run(cfg, image, (vcpus, memory), quiet, input, job_disk, command).await,
         Cmd::Pull { images } => pull(cfg, images).await,
         Cmd::Prune => {
             let server = Server::new(cfg.clone(), AGENT)?;
@@ -220,10 +224,10 @@ async fn connect(path: &Path) -> Result<BackendPluginClient<tonic::transport::Ch
 async fn run(
     cfg: Config,
     image: String,
-    vcpus: Option<u32>,
-    memory: Option<u32>,
+    (vcpus, memory): (Option<u32>, Option<u32>),
     quiet: bool,
     input: Option<String>,
+    job_disk: Option<String>,
     mut command: Vec<String>,
 ) -> Result<()> {
     if command.is_empty() {
@@ -242,6 +246,9 @@ async fn run(
     }
     if let Some(m) = memory {
         opts.insert("memory_mib".to_string(), m.to_string());
+    }
+    if let Some(disk) = job_disk {
+        opts.insert("job_disk".into(), disk);
     }
     let t0 = Instant::now();
     let id = c
