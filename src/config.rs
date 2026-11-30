@@ -1,7 +1,7 @@
 //! ember's configuration file. Every field has a default, so an empty file
 //! (or none) is a working configuration.
 
-use std::{net::Ipv4Addr, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, net::Ipv4Addr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer};
@@ -28,6 +28,8 @@ pub struct Config {
     /// Guests cannot reach the host, so these must be public resolvers.
     pub dns: Vec<String>,
     pub default_image: String,
+    /// Named, operator-prepared filesystem images available to jobs.
+    pub job_disks: BTreeMap<String, PathBuf>,
     /// How long a tag's digest is trusted before asking the registry again.
     #[serde(deserialize_with = "duration")]
     pub image_refresh: Duration,
@@ -60,6 +62,7 @@ impl Default for Config {
             subnet: "172.30.0.0/16".into(),
             dns: vec!["1.1.1.1".into(), "9.9.9.9".into()],
             default_image: "docker.io/library/node:24-trixie".into(),
+            job_disks: BTreeMap::new(),
             image_refresh: Duration::from_secs(3600),
             image_keep: Duration::from_secs(7 * 24 * 3600),
             max_image_mib: 16 << 10,
@@ -136,6 +139,11 @@ impl Config {
         for p in [&mut c.state_dir, &mut c.firecracker, &mut c.kernel] {
             if p.is_relative() {
                 *p = cwd.join(&*p);
+            }
+        }
+        for path in c.job_disks.values_mut() {
+            if path.is_relative() {
+                *path = cwd.join(&*path);
             }
         }
         c.validate()?;
@@ -266,12 +274,20 @@ mod tests {
     fn load_merges_over_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("c.yaml");
-        std::fs::write(&p, "slots: 4\nstate_dir: rel\nimage_keep: 1h30m\n").unwrap();
+        std::fs::write(
+            &p,
+            "slots: 4\nstate_dir: rel\nimage_keep: 1h30m\njob_disks:\n  tools: disks/tools.ext4\n",
+        )
+        .unwrap();
         let c = Config::load(p.to_str().unwrap()).unwrap();
         assert_eq!(c.slots, 4);
         assert_eq!(c.vcpus, Config::default().vcpus);
         assert!(c.state_dir.is_absolute());
         assert_eq!(c.image_keep, Duration::from_secs(5400));
+        assert_eq!(
+            c.job_disks["tools"],
+            std::env::current_dir().unwrap().join("disks/tools.ext4")
+        );
         assert!(Config::load(dir.path().join("missing").to_str().unwrap()).is_ok());
         std::fs::write(&p, "slotz: 4\n").unwrap();
         assert!(

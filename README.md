@@ -149,6 +149,22 @@ host's `MemAvailable` still covers it plus `host_reserve_mib`; otherwise the
 job waits. If the kernel still runs out, its OOM killer takes a VM first,
 and ember keeps serving the others.
 
+### Prepared job disks
+
+A job that needs a large tool bundle can start from a prepared filesystem image.
+An operator registers the image in Ember's configuration.
+
+```yaml
+job_disks:
+  tools: /var/lib/ember/job-disks/tools.ext4
+```
+
+Run `ember run --job-disk tools -- <command>` to attach a writable clone of the
+image as `/dev/vdb`. The guest can mount the device. Ember discards the clone
+when it removes the VM. The image and Ember's state directory must be on the
+same reflink-capable filesystem. Prepare the image with the ownership and free
+space the guest needs. Keep credentials and job output outside the template.
+
 ## Limitations
 
 - No service containers (`services:`) and no Docker inside jobs yet; the job
