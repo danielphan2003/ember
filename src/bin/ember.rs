@@ -57,11 +57,26 @@ enum Cmd {
         /// Memory in MiB.
         #[arg(long)]
         memory: Option<u32>,
+        /// Host vsock cache mode: rw, ro, or off.
+        #[arg(long)]
+        cache_mode: Option<String>,
+        /// Host vsock cache namespace scope.
+        #[arg(long)]
+        cache_scope: Option<String>,
+        /// Guest init mode: agent, full, or an absolute init path.
+        #[arg(long)]
+        init_mode: Option<String>,
+        /// Run in rootless guest mode (non-root user, XDG_RUNTIME_DIR, subuid/subgid, cgroupv2 delegation).
+        #[arg(long)]
+        rootless: bool,
+        /// Username or uid for rootless guest mode (implies --rootless).
+        #[arg(long)]
+        rootless_user: Option<String>,
         /// Do not print boot and timing lines.
         #[arg(short, long)]
         quiet: bool,
-        /// Tar archive extracted into /root/work, where the command then
-        /// runs; `-` reads it from stdin.
+        /// Tar archive extracted into /root/work (or /ember/work in rootless
+        /// mode), where the command then runs; `-` reads it from stdin.
         #[arg(long)]
         input: Option<String>,
         #[arg(trailing_var_arg = true)]
@@ -101,10 +116,33 @@ async fn dispatch(cli: Cli) -> Result<()> {
             image,
             vcpus,
             memory,
+            cache_mode,
+            cache_scope,
+            init_mode,
+            rootless,
+            rootless_user,
             quiet,
             input,
             command,
-        } => run(cfg, image, vcpus, memory, quiet, input, command).await,
+        } => {
+            run(
+                cfg,
+                RunOpts {
+                    image,
+                    vcpus,
+                    memory,
+                    cache_mode,
+                    cache_scope,
+                    init_mode,
+                    rootless,
+                    rootless_user,
+                    quiet,
+                    input,
+                    command,
+                },
+            )
+            .await
+        }
         Cmd::Pull { images } => pull(cfg, images).await,
         Cmd::Prune => {
             let server = Server::new(cfg.clone(), AGENT)?;
@@ -215,19 +253,25 @@ async fn connect(path: &Path) -> Result<BackendPluginClient<tonic::transport::Ch
     Ok(BackendPluginClient::new(channel).max_decoding_message_size(16 << 20))
 }
 
-/// Talks to a running `ember serve` exactly like the Forgejo runner does:
-/// Create, Start, Exec, Remove.
-async fn run(
-    cfg: Config,
+struct RunOpts {
     image: String,
     vcpus: Option<u32>,
     memory: Option<u32>,
+    cache_mode: Option<String>,
+    cache_scope: Option<String>,
+    init_mode: Option<String>,
+    rootless: bool,
+    rootless_user: Option<String>,
     quiet: bool,
     input: Option<String>,
-    mut command: Vec<String>,
-) -> Result<()> {
-    if command.is_empty() {
-        command = vec![
+    command: Vec<String>,
+}
+
+/// Talks to a running `ember serve` exactly like the Forgejo runner does:
+/// Create, Start, Exec, Remove.
+async fn run(cfg: Config, mut r: RunOpts) -> Result<()> {
+    if r.command.is_empty() {
+        r.command = vec![
             "sh".into(),
             "-c".into(),
             "uname -a; head -2 /etc/os-release".into(),
@@ -237,16 +281,32 @@ async fn run(
         .await
         .with_context(|| format!("is `ember serve` running at {}?", cfg.listen))?;
     let mut opts = std::collections::HashMap::new();
-    if let Some(v) = vcpus {
+    if let Some(v) = r.vcpus {
         opts.insert("vcpus".to_string(), v.to_string());
     }
-    if let Some(m) = memory {
+    if let Some(m) = r.memory {
         opts.insert("memory_mib".to_string(), m.to_string());
+    }
+    if let Some(cm) = r.cache_mode {
+        opts.insert("cache_mode".to_string(), cm);
+    }
+    if let Some(cs) = r.cache_scope {
+        opts.insert("cache_scope".to_string(), cs);
+    }
+    if let Some(im) = r.init_mode {
+        opts.insert("init_mode".to_string(), im);
+    }
+    let effective_rootless = r.rootless || r.rootless_user.is_some() || cfg.rootless;
+    if r.rootless || r.rootless_user.is_some() {
+        opts.insert("rootless".to_string(), "true".to_string());
+    }
+    if let Some(ru) = r.rootless_user {
+        opts.insert("rootless_user".to_string(), ru);
     }
     let t0 = Instant::now();
     let id = c
         .create(CreateRequest {
-            image,
+            image: r.image,
             name: "ember-run".into(),
             backend_options: opts,
             ..Default::default()
@@ -254,22 +314,43 @@ async fn run(
         .await?
         .into_inner()
         .environment_id;
-    let code = run_in(&mut c, &id, command, input, quiet, t0).await;
+
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("install SIGTERM handler")?;
+    let outcome = tokio::select! {
+        res = run_in(&mut c, &id, r.command, r.input, r.quiet, effective_rootless, t0) => {
+            Either::Done(res)
+        }
+        _ = tokio::signal::ctrl_c() => Either::Signal(130),
+        _ = term.recv() => Either::Signal(143),
+    };
     let _ = c.remove(RemoveRequest { environment_id: id }).await;
-    let code = code?;
-    if code != 0 {
-        std::process::exit(code);
+    match outcome {
+        Either::Done(res) => {
+            let code = res?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Either::Signal(sig_code) => std::process::exit(sig_code),
     }
-    Ok(())
+}
+
+enum Either {
+    Done(Result<i32>),
+    Signal(i32),
 }
 
 const WORK: &str = "/root/work";
+const WORK_ROOTLESS: &str = "/ember/work";
 
-/// Streams a tar archive (a file, or stdin for `-`) into WORK in the guest.
+/// Streams a tar archive (a file, or stdin for `-`) into `dest` in the guest.
 async fn copy_in(
     c: &mut BackendPluginClient<tonic::transport::Channel>,
     id: &str,
     src: String,
+    dest: &str,
 ) -> Result<()> {
     let mut r: Box<dyn std::io::Read + Send> = if src == "-" {
         Box::new(std::io::stdin())
@@ -280,7 +361,7 @@ async fn copy_in(
     // The server takes environment_id and dest_path from the first chunk only.
     let mut first = Some(CopyInChunk {
         environment_id: Some(id.into()),
-        dest_path: Some(WORK.into()),
+        dest_path: Some(dest.into()),
         ..Default::default()
     });
     let reader = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -318,6 +399,7 @@ async fn run_in(
     command: Vec<String>,
     input: Option<String>,
     quiet: bool,
+    rootless: bool,
     t0: Instant,
 ) -> Result<i32> {
     let mut start = c
@@ -326,7 +408,10 @@ async fn run_in(
         })
         .await?
         .into_inner();
-    let mut env = std::collections::HashMap::from([("HOME".to_string(), "/root".to_string())]);
+    let mut env = std::collections::HashMap::new();
+    if !rootless {
+        env.insert("HOME".to_string(), "/root".to_string());
+    }
     while let Some(msg) = start.next().await {
         match msg?.output {
             Some(start_output::Output::Data(d)) if !quiet => {
@@ -342,9 +427,11 @@ async fn run_in(
     let ready = t0.elapsed();
     let workdir = match input {
         Some(src) => {
-            copy_in(c, id, src).await?;
-            WORK
+            let dest = if rootless { WORK_ROOTLESS } else { WORK };
+            copy_in(c, id, src, dest).await?;
+            dest
         }
+        None if rootless => "",
         None => "/root",
     };
     let mut exec = c

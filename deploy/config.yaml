@@ -27,3 +27,21 @@ disk_gib: 16
 host_reserve_mib: 1024               # a VM waits until MemAvailable covers it plus this
 memory_budget_mib: 0                 # memory promised to all VMs at once; 0 = MemTotal - host_reserve_mib
 min_free_gib: 20                     # no VM starts while state_dir has less free space
+
+# Optional guest modes for Docker, Podman or Postgres inside jobs.
+init_mode: agent                     # "agent" (fast PID 1), "full" (handoff /sbin/init + container prep), or /path/to/init
+rootless: false                      # true: non-root user, XDG_RUNTIME_DIR, subuid/subgid, delegated cgroupv2
+rootless_user: ""                    # empty: image's non-root USER, existing UID 1000, or created `ember`
+
+# Optional host-side vsock HTTP cache proxy (disabled until dir or upstream is set).
+# Guests talk to http://127.0.0.1:<guest_port> ($EMBER_CACHE_URL) over vsock; host networking stays closed.
+# cache:
+#   dir: /var/lib/ember/cache        # built-in local HTTP/WebDAV cache (mutually exclusive with upstream)
+#   max_size_mib: 4096               # LRU eviction cap for local cache
+#   max_object_mib: 512              # per-object upload limit
+#   # upstream: unix:///run/cache.sock   # or https://cache.example.com (host-only credentials below)
+#   # auth_header: Authorization
+#   # auth_scheme: Bearer
+#   # auth_token_file: /run/credentials/ember.service/cache-token
+#   guest_port: 18080
+#   mode: rw                         # "rw" or "ro" (per-job cache_mode cannot escalate above this)

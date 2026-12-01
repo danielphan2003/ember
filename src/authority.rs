@@ -13,7 +13,10 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
+    sync::watch,
+};
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const HEADERS: u8 = 0x1;
@@ -29,12 +32,24 @@ const MAX_BLOCK: usize = 256 << 10; // far above any gRPC request's headers
 // in sync. The client's own table size only affects our decoder, which
 // follows the size updates the client encodes in its blocks.
 
+/// Per-connection lifecycle signal attached to every gRPC request via tonic
+/// ConnectInfo. `closed` flips to `true` as soon as the client socket closes.
+#[derive(Clone)]
+pub struct ConnInfo {
+    pub closed: watch::Receiver<bool>,
+}
+
 /// The server side of a repaired connection.
-pub struct Conn(DuplexStream);
+pub struct Conn {
+    stream: DuplexStream,
+    info: ConnInfo,
+}
 
 impl tonic::transport::server::Connected for Conn {
-    type ConnectInfo = ();
-    fn connect_info(&self) {}
+    type ConnectInfo = ConnInfo;
+    fn connect_info(&self) -> ConnInfo {
+        self.info.clone()
+    }
 }
 
 impl AsyncRead for Conn {
@@ -43,7 +58,7 @@ impl AsyncRead for Conn {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
@@ -53,13 +68,13 @@ impl AsyncWrite for Conn {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        Pin::new(&mut self.stream).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.stream).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -69,6 +84,7 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let (server_end, ours) = tokio::io::duplex(256 << 10);
+    let (closed_tx, closed_rx) = watch::channel(false);
     let (mut client_r, mut client_w) = tokio::io::split(client);
     let (mut ours_r, mut ours_w) = tokio::io::split(ours);
     tokio::spawn(async move {
@@ -77,9 +93,13 @@ where
     });
     tokio::spawn(async move {
         let _ = rewrite(&mut client_r, &mut ours_w).await;
+        let _ = closed_tx.send(true);
         let _ = ours_w.shutdown().await;
     });
-    Conn(server_end)
+    Conn {
+        stream: server_end,
+        info: ConnInfo { closed: closed_rx },
+    }
 }
 
 /// Copies client frames to the server, repairing header blocks.
@@ -251,5 +271,20 @@ mod tests {
         assert_eq!(authority.1, b"localhost");
         let (kind, _, _, payload) = read_frame(&mut r).await.unwrap().unwrap();
         assert_eq!((kind, payload.as_slice()), (0x0, &b"hi"[..]));
+    }
+
+    #[tokio::test]
+    async fn signals_disconnect_when_client_drops() {
+        use tonic::transport::server::Connected;
+
+        let (client, server) = tokio::io::duplex(4096);
+        let conn = wrap(server);
+        let mut closed = conn.connect_info().closed;
+        assert!(!*closed.borrow());
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), closed.wait_for(|&c| c))
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

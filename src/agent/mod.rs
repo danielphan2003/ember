@@ -37,8 +37,16 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 const DRAIN: Duration = Duration::from_millis(200);
 const DRAIN_MAX: Duration = Duration::from_secs(5);
 
-#[derive(Default)]
-pub struct Agent;
+#[derive(Default, Clone)]
+pub struct Agent {
+    rootless: Option<init::RootlessUser>,
+}
+
+impl Agent {
+    pub fn with_rootless(rootless: Option<init::RootlessUser>) -> Self {
+        Self { rootless }
+    }
+}
 
 type Stream<T> = ReceiverStream<Result<T, Status>>;
 type ExecTx = mpsc::Sender<Result<ExecOutput, Status>>;
@@ -66,6 +74,7 @@ impl pb::backend_plugin_server::BackendPlugin for Agent {
     type ExecStream = Stream<ExecOutput>;
     async fn exec(&self, req: Request<ExecRequest>) -> Result<Response<Self::ExecStream>, Status> {
         let req = req.into_inner();
+        let rootless = self.rootless.clone();
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             // A clone only to notice the client going away; dropped when
@@ -76,7 +85,7 @@ impl pb::backend_plugin_server::BackendPlugin for Agent {
                 last: std::sync::Mutex::new(std::time::Instant::now()),
                 sending: Default::default(),
             });
-            if let Err(msg) = run(req, out.clone(), watcher).await {
+            if let Err(msg) = run(req, out.clone(), watcher, rootless).await {
                 out.finish(exec_output::Output::ExecFailed(pb::ExecFailed {
                     error_message: msg,
                 }))
@@ -99,9 +108,10 @@ impl pb::backend_plugin_server::BackendPlugin for Agent {
             .dest_path
             .clone()
             .ok_or_else(|| Status::invalid_argument("copyin: first chunk has no dest_path"))?;
+        let owner = self.rootless.as_ref().map(|u| (u.uid, u.gid));
         let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
         let untar = tokio::task::spawn_blocking(move || {
-            tarfs::untar(tarfs::ChanReader::new(rx), Path::new(&dest))
+            tarfs::untar_with_owner(tarfs::ChanReader::new(rx), Path::new(&dest), owner)
         });
         let mut pending = Some(first.data);
         let mut tx = Some(tx);
@@ -204,7 +214,12 @@ impl ExecSink {
     }
 }
 
-async fn run(req: ExecRequest, out: Arc<ExecSink>, watcher: ExecTx) -> Result<(), String> {
+async fn run(
+    req: ExecRequest,
+    out: Arc<ExecSink>,
+    watcher: ExecTx,
+    rootless: Option<init::RootlessUser>,
+) -> Result<(), String> {
     let argv = req.command;
     let Some(name) = argv.first() else {
         return Err("empty command".into());
@@ -213,14 +228,47 @@ async fn run(req: ExecRequest, out: Arc<ExecSink>, watcher: ExecTx) -> Result<()
     if env.get("PATH").is_none_or(|p| p.is_empty()) {
         env.insert("PATH".into(), DEFAULT_PATH.into());
     }
-    let user = lookup_user(req.user.as_deref().unwrap_or(""))?;
+
+    let (user, runtime_dir, cgroup_dir, username) = match (&rootless, req.user.as_deref()) {
+        (Some(ru), None | Some("" | "root" | "0")) => (
+            User {
+                ids: Some((ru.uid, ru.gid)),
+                home: Some(ru.home.clone()),
+            },
+            Some(ru.runtime_dir.clone()),
+            ru.cgroup_dir.clone(),
+            Some(ru.name.clone()),
+        ),
+        _ => {
+            let u = lookup_user(req.user.as_deref().unwrap_or(""))?;
+            let uname = req
+                .user
+                .as_deref()
+                .map(|s| s.split_once(':').map_or(s, |(n, _)| n))
+                .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
+                .map(String::from);
+            (u, None, None, uname)
+        }
+    };
     if let Some(home) = &user.home {
         env.entry("HOME".into()).or_insert_with(|| home.clone());
+    }
+    if let Some(uname) = &username {
+        env.entry("USER".into()).or_insert_with(|| uname.clone());
+        env.entry("LOGNAME".into()).or_insert_with(|| uname.clone());
+    }
+    if let Some(rdir) = &runtime_dir {
+        env.entry("XDG_RUNTIME_DIR".into())
+            .or_insert_with(|| rdir.clone());
     }
     let bin = look_path(name, &env["PATH"])?;
 
     let dir = if req.workdir.is_empty() {
-        PathBuf::from("/")
+        if let Some(ru) = &rootless {
+            PathBuf::from(&ru.home)
+        } else {
+            PathBuf::from("/")
+        }
     } else {
         PathBuf::from(&req.workdir)
     };
@@ -232,6 +280,14 @@ async fn run(req: ExecRequest, out: Arc<ExecSink>, watcher: ExecTx) -> Result<()
         }
     }
 
+    let gids = match (user.ids, username.as_deref()) {
+        (Some((_, gid)), Some(uname)) => lookup_groups_in(uname, gid, Path::new("/etc")),
+        (Some((_, gid)), None) => vec![gid],
+        _ => Vec::new(),
+    };
+    let cgroup_procs =
+        cgroup_dir.and_then(|d| std::ffi::CString::new(format!("{d}/cgroup.procs")).ok());
+
     let mut cmd = Command::new(&bin);
     cmd.arg0(name)
         .args(&argv[1..])
@@ -242,8 +298,38 @@ async fn run(req: ExecRequest, out: Arc<ExecSink>, watcher: ExecTx) -> Result<()
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    if let Some((uid, gid)) = user.ids {
-        cmd.uid(uid).gid(gid);
+    if user.ids.is_some() || cgroup_procs.is_some() {
+        let ids = user.ids;
+        // Move into the delegated cgroup and drop supplementary groups/gid/uid
+        // in pre_exec while still root, before execve.
+        unsafe {
+            cmd.pre_exec(move || {
+                if let Some(p) = &cgroup_procs {
+                    let fd = libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    if fd >= 0 {
+                        let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
+                        libc::close(fd);
+                    }
+                }
+                if let Some((uid, gid)) = ids {
+                    if !gids.is_empty() {
+                        let rc = libc::setgroups(gids.len() as _, gids.as_ptr());
+                        if rc != 0
+                            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    if libc::setgid(gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
     let pgid = child.id().map(|p| p as i32);
@@ -383,4 +469,23 @@ pub fn lookup_user_in(spec: &str, etc: &Path) -> Result<User, String> {
         ids: Some((uid, gid)),
         home,
     })
+}
+
+/// Collects a user's primary and supplementary GIDs from `etc/group`.
+pub fn lookup_groups_in(username: &str, primary_gid: u32, etc: &Path) -> Vec<u32> {
+    let mut gids = vec![primary_gid];
+    let raw = std::fs::read_to_string(etc.join("group")).unwrap_or_default();
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let Ok(gid) = fields[2].parse::<u32>() else {
+            continue;
+        };
+        if fields[3].split(',').any(|m| m.trim() == username) && !gids.contains(&gid) {
+            gids.push(gid);
+        }
+    }
+    gids
 }

@@ -2,7 +2,13 @@
 //! config whose host network is up (`ember host up`) and no `ember serve`
 //! uses the same slots. `just e2e` builds and runs it natively (KVM).
 
-use std::{io::Read, net::Ipv4Addr, path::Path, time::Instant};
+use std::{
+    collections::HashMap,
+    io::Read,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use ember::{
     AGENT,
@@ -20,24 +26,7 @@ use tonic::transport::{Channel, Endpoint};
 
 const IMAGE: &str = "docker.io/library/alpine:3.22";
 
-async fn setup(dir: &Path) -> Option<BackendPluginClient<Channel>> {
-    let path = std::env::var("EMBER_E2E_CONFIG")
-        .ok()
-        .filter(|p| !p.is_empty())?;
-    let cfg = Config::load(&path).unwrap();
-    assert!(cfg.slots >= 2, "e2e needs at least 2 slots");
-    assert!(
-        !AGENT.is_empty(),
-        "build with `just e2e` so the agent is embedded"
-    );
-    let server = Server::new(cfg, AGENT).unwrap();
-    let sock = dir.join("ember.sock");
-    let lis = tokio::net::UnixListener::bind(&sock).unwrap();
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(BackendPluginServer::new(server))
-            .serve_with_incoming(UnixListenerStream::new(lis)),
-    );
+async fn connect_sock(sock: PathBuf) -> BackendPluginClient<Channel> {
     let ch = Endpoint::from_static("http://ember")
         .connect_with_connector(tower::service_fn(move |_| {
             let sock = sock.clone();
@@ -49,21 +38,64 @@ async fn setup(dir: &Path) -> Option<BackendPluginClient<Channel>> {
         }))
         .await
         .unwrap();
-    Some(BackendPluginClient::new(ch))
+    BackendPluginClient::new(ch)
+}
+
+async fn setup_with(
+    dir: &Path,
+    mutate: impl FnOnce(&mut Config),
+) -> Option<(Server, PathBuf, BackendPluginClient<Channel>)> {
+    let path = std::env::var("EMBER_E2E_CONFIG")
+        .ok()
+        .filter(|p| !p.is_empty())?;
+    let mut cfg = Config::load(&path).unwrap();
+    mutate(&mut cfg);
+    cfg.validate().unwrap();
+    assert!(cfg.slots >= 2, "e2e needs at least 2 slots");
+    assert!(
+        !AGENT.is_empty(),
+        "build with `just e2e` so the agent is embedded"
+    );
+    let server = Server::new(cfg, AGENT).unwrap();
+    let sock = dir.join("ember.sock");
+    let lis = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(BackendPluginServer::new(server.clone()))
+            .serve_with_incoming(
+                UnixListenerStream::new(lis).map(|c| c.map(ember::authority::wrap)),
+            ),
+    );
+    let client = connect_sock(sock.clone()).await;
+    Some((server, sock, client))
+}
+
+async fn setup(dir: &Path) -> Option<BackendPluginClient<Channel>> {
+    setup_with(dir, |_| {}).await.map(|(_, _, c)| c)
 }
 
 struct Vm {
     c: BackendPluginClient<Channel>,
     id: String,
+    image_env: HashMap<String, String>,
 }
 
 impl Vm {
     async fn boot(c: &BackendPluginClient<Channel>) -> Vm {
+        Self::boot_with(c, IMAGE, HashMap::new()).await
+    }
+
+    async fn boot_with(
+        c: &BackendPluginClient<Channel>,
+        image: &str,
+        backend_options: HashMap<String, String>,
+    ) -> Vm {
         let mut c = c.clone();
         let t0 = Instant::now();
         let id = c
             .create(CreateRequest {
-                image: IMAGE.into(),
+                image: image.into(),
+                backend_options,
                 ..Default::default()
             })
             .await
@@ -77,21 +109,29 @@ impl Vm {
             .await
             .unwrap()
             .into_inner();
+        let mut image_env = HashMap::new();
         while let Some(msg) = s.next().await {
             match msg.unwrap().output.unwrap() {
                 start_output::Output::Data(d) => eprint!("{}", String::from_utf8_lossy(&d.data)),
-                start_output::Output::StartComplete(_) => break,
+                start_output::Output::StartComplete(done) => {
+                    image_env = done.image_env;
+                    break;
+                }
             }
         }
         eprintln!("{id} ready after {} ms", t0.elapsed().as_millis());
-        Vm { c, id }
+        Vm { c, id, image_env }
     }
 
     async fn sh(&mut self, script: &str) -> (String, i32) {
+        self.sh_in(script, "/root").await
+    }
+
+    async fn sh_in(&mut self, script: &str, workdir: &str) -> (String, i32) {
         let req = ExecRequest {
             environment_id: self.id.clone(),
             command: vec!["sh".into(), "-c".into(), script.into()],
-            workdir: "/root".into(),
+            workdir: workdir.into(),
             env: [(
                 "PATH".to_string(),
                 "/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
@@ -287,4 +327,229 @@ fn e2e_many_fixups() {
     let t0 = Instant::now();
     ember::image::build_ext4(&tree, &out, 256 << 20, &fixups, &Default::default()).unwrap();
     eprintln!("3000 fixups applied in {} ms", t0.elapsed().as_millis());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_vsock_cache_proxy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let Some((_, _, c)) = setup_with(tmp.path(), |cfg| {
+        cfg.cache.dir = Some(cache_dir.clone());
+        cfg.cache.guest_port = 18080;
+    })
+    .await
+    else {
+        return;
+    };
+
+    // VM A writes to scope "alpha" over the vsock cache bridge (plain HTTP on loopback).
+    let mut a = Vm::boot_with(&c, IMAGE, [("cache_scope".into(), "alpha".into())].into()).await;
+    assert_eq!(
+        a.image_env.get("EMBER_CACHE_URL").map(String::as_str),
+        Some("http://127.0.0.1:18080")
+    );
+    let put_script = r#"
+printf 'PUT /build/art.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-vsock' | nc 127.0.0.1 18080
+"#;
+    let (resp, code) = a.sh(put_script).await;
+    assert_eq!(code, 0);
+    assert!(
+        resp.contains("201 Created"),
+        "unexpected PUT resp: {resp:?}"
+    );
+    // Host gateway must still be unreachable even with the cache proxy active.
+    let (gw_out, _) = a.sh("ip route | awk '/default/ {print $3}'").await;
+    let gw = gw_out.trim();
+    assert_ne!(
+        a.sh(&format!("nc -z -w 2 {gw} 22 || nc -z -w 2 {gw} 80"))
+            .await
+            .1,
+        0
+    );
+    a.remove().await;
+
+    // VM B (same scope, read-only) reads it back, and cannot overwrite it.
+    let mut b = Vm::boot_with(
+        &c,
+        IMAGE,
+        [
+            ("cache_scope".into(), "alpha".into()),
+            ("cache_mode".into(), "ro".into()),
+        ]
+        .into(),
+    )
+    .await;
+    let (got, code) = b.sh(r#"wget -qO- "$EMBER_CACHE_URL/build/art.txt""#).await;
+    assert_eq!((got.as_str(), code), ("hello-vsock", 0));
+    let (ro_put, _) = b.sh(put_script).await;
+    assert!(ro_put.contains("403 Forbidden"), "ro PUT resp: {ro_put:?}");
+    b.remove().await;
+
+    // VM C (different scope) gets 404.
+    let mut other = Vm::boot_with(&c, IMAGE, [("cache_scope".into(), "beta".into())].into()).await;
+    let (miss, _) = other
+        .sh("printf 'GET /build/art.txt HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' | nc 127.0.0.1 18080")
+        .await;
+    assert!(miss.contains("404 Not Found"), "beta resp: {miss:?}");
+    other.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_client_disconnect_and_vm_exit_teardown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((server, sock, _)) = setup_with(tmp.path(), |_| {}).await else {
+        return;
+    };
+    let initial_slots = server.available_slots();
+
+    // 1. Client disconnects abruptly without calling Remove: VM dies and budget returns.
+    {
+        let client = connect_sock(sock.clone()).await;
+        let _vm = Vm::boot_with(&client, IMAGE, [("memory_mib".into(), "512".into())].into()).await;
+        assert_eq!(server.committed_mib(), 512);
+        assert_eq!(server.available_slots(), initial_slots - 1);
+        assert_eq!(server.env_count(), 1);
+        // Drop both `_vm` and `client` without Remove.
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (server.committed_mib() > 0
+        || server.available_slots() != initial_slots
+        || server.env_count() > 0)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        server.committed_mib(),
+        0,
+        "memory budget leaked after client disconnect"
+    );
+    assert_eq!(
+        server.available_slots(),
+        initial_slots,
+        "slot leaked after client disconnect"
+    );
+    assert_eq!(
+        server.env_count(),
+        0,
+        "environment leaked after client disconnect"
+    );
+
+    // 2. Firecracker exits unexpectedly (guest reboot/crash): budget & slot return immediately.
+    let client = connect_sock(sock.clone()).await;
+    let mut vm = Vm::boot_with(&client, IMAGE, [("memory_mib".into(), "512".into())].into()).await;
+    assert_eq!(server.committed_mib(), 512);
+    // Force guest reboot and drain the exec stream so the command actually runs.
+    if let Ok(resp) =
+        vm.c.exec(ExecRequest {
+            environment_id: vm.id.clone(),
+            command: vec!["/sbin/reboot".into(), "-f".into()],
+            workdir: "/root".into(),
+            ..Default::default()
+        })
+        .await
+    {
+        let mut stream = resp.into_inner();
+        while stream.next().await.is_some() {}
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (server.committed_mib() > 0 || server.available_slots() != initial_slots)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        server.committed_mib(),
+        0,
+        "memory budget leaked after VM exit"
+    );
+    assert_eq!(
+        server.available_slots(),
+        initial_slots,
+        "slot leaked after VM exit"
+    );
+    vm.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_rootless_and_full_init_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((_, _, c)) = setup_with(tmp.path(), |_| {}).await else {
+        return;
+    };
+
+    // Rootless guest mode: non-root user, XDG_RUNTIME_DIR, subuid/subgid,
+    // delegated cgroupv2 subtree, shared root mount, ip_forward=1, owned CopyIn.
+    let mut rl = Vm::boot_with(&c, IMAGE, [("rootless".into(), "true".into())].into()).await;
+    let (out, code) = rl
+        .sh_in(
+            "printf 'uid=%s user=%s rt=%s ipf=%s subuid=%s cg=%s\n' \
+             \"$(id -u)\" \"$(whoami)\" \"$XDG_RUNTIME_DIR\" \
+             \"$(cat /proc/sys/net/ipv4/ip_forward)\" \
+             \"$(grep -c '^ember:' /etc/subuid)\" \
+             \"$(cat /proc/self/cgroup)\"",
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "rootless probe failed: {out}");
+    assert!(out.contains("uid=1000"), "{out}");
+    assert!(out.contains("user=ember"), "{out}");
+    assert!(out.contains("rt=/run/user/1000"), "{out}");
+    assert!(out.contains("ipf=1"), "{out}");
+    assert!(out.contains("subuid=1"), "{out}");
+    assert!(out.contains("/user-1000"), "{out}");
+    let (shared, code) = rl
+        .sh_in(
+            "grep -E ' / / ' /proc/self/mountinfo | grep -q 'shared:' && echo shared",
+            "",
+        )
+        .await;
+    assert_eq!((shared.trim(), code), ("shared", 0));
+
+    // CopyIn into /ember/work must be owned by the rootless user (1000:1000).
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    let body = b"ok\n";
+    h.set_size(body.len() as u64);
+    h.set_mode(0o644);
+    b.append_data(&mut h, "hello.txt", &body[..]).unwrap();
+    let chunks = vec![
+        CopyInChunk {
+            environment_id: Some(rl.id.clone()),
+            dest_path: Some("/ember/work".into()),
+            data: vec![],
+        },
+        CopyInChunk {
+            data: b.into_inner().unwrap(),
+            ..Default::default()
+        },
+    ];
+    rl.c.copy_in(tokio_stream::iter(chunks)).await.unwrap();
+    let (owner, code) = rl
+        .sh_in(
+            "stat -c '%u:%g' /ember/work/hello.txt && echo appended >> /ember/work/hello.txt",
+            "/ember/work",
+        )
+        .await;
+    assert_eq!((owner.trim(), code), ("1000:1000", 0));
+    rl.remove().await;
+
+    // Full-init mode on an OCI image: hands off PID 1 to /sbin/init (when present),
+    // sets shared root mount, ip_forward=1, and delegates cgroup2 controllers.
+    let mut fi = Vm::boot_with(&c, IMAGE, [("init_mode".into(), "full".into())].into()).await;
+    let (out, code) = fi
+        .sh("tr '\\0' ' ' </proc/1/cmdline; echo; cat /proc/sys/net/ipv4/ip_forward; cat /sys/fs/cgroup/cgroup.subtree_control; grep -E ' / / ' /proc/self/mountinfo")
+        .await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("/sbin/init"),
+        "expected /sbin/init as PID 1: {out}"
+    );
+    assert!(out.contains("\n1\n"), "expected ip_forward=1: {out}");
+    assert!(
+        out.contains("memory") || out.contains("pids"),
+        "expected cgroup controllers: {out}"
+    );
+    assert!(out.contains("shared:"), "expected shared root mount: {out}");
+    fi.remove().await;
 }

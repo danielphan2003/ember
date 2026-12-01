@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod authority;
+pub mod cache;
 pub mod config;
 pub mod hostnet;
 pub mod image;
@@ -23,5 +24,12 @@ pub mod pb {
 /// Empty when ember was built without it (see build.rs).
 pub static AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ember-agent"));
 
-/// The vsock port ember-agent listens on.
+/// The vsock port ember-agent listens on for BackendPlugin gRPC calls.
 pub const AGENT_PORT: u32 = 1024;
+
+/// The vsock port ember-agent listens on for host-disconnect teardown.
+/// When the host closes this stream, the guest powers off.
+pub const CONTROL_PORT: u32 = 1025;
+
+/// The host vsock port guests connect to for the host-side cache proxy.
+pub const CACHE_PORT: u32 = 1026;
