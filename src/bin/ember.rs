@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand};
 use ember::{
     AGENT,
     config::Config,
+    container_peer::{ContainerPeer, ContainerPeerConfig},
     hostnet,
     pb::{
         self, CopyInChunk, CreateRequest, ExecRequest, RemoveRequest, StartRequest,
@@ -78,6 +79,33 @@ enum Cmd {
         #[arg(value_parser = ["up", "down"])]
         action: String,
     },
+    /// Serve the plugin protocol backed by a Docker-compatible CLI (for non-KVM peers).
+    ContainerPeer {
+        /// Unix socket to listen on (unix:///path).
+        #[arg(long)]
+        listen: String,
+        /// Docker-compatible CLI binary or wrapper script.
+        #[arg(long, default_value = "docker")]
+        docker: String,
+        /// Optional lease helper spawned on Start (must print `ready` on stdout).
+        #[arg(long)]
+        lease_cmd: Option<String>,
+        /// Maximum concurrent containers.
+        #[arg(long, default_value_t = 1)]
+        slots: usize,
+        /// Maximum environment lifetime in seconds.
+        #[arg(long)]
+        max_lifetime_secs: Option<u64>,
+        /// Default vCPUs when backend_options omits vcpus.
+        #[arg(long, default_value_t = 2)]
+        vcpus: u32,
+        /// Default memory in MiB when backend_options omits memory_mib.
+        #[arg(long, default_value_t = 2048)]
+        memory_mib: u32,
+        /// Default image when CreateRequest omits image and label_arg.
+        #[arg(long, default_value = "docker.io/library/node:24-trixie")]
+        default_image: String,
+    },
 }
 
 fn main() {
@@ -94,6 +122,31 @@ fn main() {
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
+    if let Cmd::ContainerPeer {
+        listen,
+        docker,
+        lease_cmd,
+        slots,
+        max_lifetime_secs,
+        vcpus,
+        memory_mib,
+        default_image,
+    } = cli.cmd
+    {
+        return serve_container_peer(
+            listen,
+            ContainerPeerConfig {
+                docker,
+                lease_cmd,
+                slots,
+                max_lifetime: max_lifetime_secs.map(Duration::from_secs),
+                vcpus,
+                memory_mib,
+                default_image,
+            },
+        )
+        .await;
+    }
     let cfg = Config::load(&cli.config)?;
     match cli.cmd {
         Cmd::Serve => serve(cfg).await,
@@ -116,6 +169,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Cmd::Doctor => doctor(&cfg),
         Cmd::Host { action } if action == "up" => hostnet::up(&cfg),
         Cmd::Host { .. } => hostnet::down(&cfg),
+        Cmd::ContainerPeer { .. } => unreachable!(),
     }
 }
 
@@ -197,6 +251,56 @@ async fn serve(cfg: Config) -> Result<()> {
         )
         .await?;
     server.shutdown().await;
+    Ok(())
+}
+
+async fn serve_container_peer(listen: String, cfg: ContainerPeerConfig) -> Result<()> {
+    use std::io::IsTerminal;
+    tracing_subscriber::fmt()
+        .with_target(false)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr)
+        .init();
+    let Some(sock) = listen.strip_prefix("unix://") else {
+        bail!("listen must be unix:///path");
+    };
+    if sock.is_empty() {
+        bail!("listen: empty unix socket path");
+    }
+    let path = PathBuf::from(sock);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(&path);
+    let lis = tokio::net::UnixListener::bind(&path)
+        .with_context(|| format!("listen on {}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))?;
+
+    let peer = ContainerPeer::new(cfg.clone());
+    let (health, health_service) = tonic_health::server::health_reporter();
+    health
+        .set_service_status("", tonic_health::ServingStatus::Serving)
+        .await;
+    let svc = BackendPluginServer::new(peer.clone()).max_decoding_message_size(16 << 20);
+    let shutdown = async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("signal");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = term.recv() => {},
+        }
+        tracing::info!("shutting down");
+    };
+    tracing::info!(listen = %listen, slots = cfg.slots, docker = %cfg.docker, "ember container-peer ready");
+    tonic::transport::Server::builder()
+        .add_service(health_service)
+        .add_service(svc)
+        .serve_with_incoming_shutdown(
+            UnixListenerStream::new(lis).map(|c| c.map(ember::authority::wrap)),
+            shutdown,
+        )
+        .await?;
+    peer.shutdown().await;
     Ok(())
 }
 

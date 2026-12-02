@@ -8,6 +8,7 @@
 pub mod agent;
 pub mod authority;
 pub mod config;
+pub mod container_peer;
 pub mod hostnet;
 pub mod image;
 pub mod registry;

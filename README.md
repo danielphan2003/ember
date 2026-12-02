@@ -132,6 +132,25 @@ dist/ember serve --config examples/dev.yaml &
 dist/ember run --config examples/dev.yaml -- uname -a
 ```
 
+## Peer forwarding
+
+Set `peers:` in `config.yaml` to a list of local Unix sockets (`unix:///...`,
+for example an authenticated mTLS proxy to another `ember` host or a local
+`ember container-peer` backed by a Docker-compatible CLI on hosts without KVM):
+
+```yaml
+peers:
+  - unix:///run/ember-peers/bridge.sock
+  - unix:///run/ember-peers/builder.sock
+```
+
+When local cannot schedule (disk below `min_free_gib`, requested memory above
+`memory_budget_mib`, or all local slots busy), `ember serve` tries each peer in
+order over `plugin.v1alpha` gRPC, proxying `Start`, `Exec`, `CopyIn`, `CopyOut`
+and `Remove` transparently. Forwarded requests carry `ember_forwarded=1` (one
+hop max, preventing loops) and `ember_no_wait=1` (busy peers fail fast so the
+caller can try the next peer or fall back to its own local wait).
+
 ## Performance
 
 Measured on an Intel i7-11850H (16 GB, btrfs on SATA SSD), 2 vCPU and 1 GiB

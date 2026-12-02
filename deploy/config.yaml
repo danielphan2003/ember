@@ -4,6 +4,9 @@
 # Keep this a unix socket: the protocol has no authentication, so anyone
 # who can reach a TCP listener can run VMs.
 listen: unix:///run/ember/ember.sock
+# Optional unix sockets of peer ember instances (or authenticated socket proxies)
+# to forward jobs to when this host cannot schedule locally.
+# peers: [unix:///run/ember-peers/bridge.sock]
 state_dir: /var/lib/ember            # image cache and VM disks; btrfs or XFS for instant clones
 firecracker: /usr/local/lib/ember/firecracker
 kernel: /usr/local/lib/ember/vmlinux

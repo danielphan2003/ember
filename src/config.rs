@@ -12,6 +12,9 @@ pub struct Config {
     /// Where the runner reaches ember: unix:///path (keep it a unix socket:
     /// the protocol has no authentication).
     pub listen: String,
+    /// Optional peer ember unix sockets (unix:///path) to forward jobs to when
+    /// this host cannot schedule them locally (low disk, over budget, or busy).
+    pub peers: Vec<String>,
     /// Image cache and per-VM working directories.
     pub state_dir: PathBuf,
     pub firecracker: PathBuf,
@@ -51,6 +54,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen: "unix:///run/ember/ember.sock".into(),
+            peers: Vec::new(),
             state_dir: "/var/lib/ember".into(),
             firecracker: "/usr/local/lib/ember/firecracker".into(),
             kernel: "/usr/local/lib/ember/vmlinux".into(),
@@ -180,6 +184,19 @@ impl Config {
         } else {
             bail!("listen must be unix:///path: the plugin protocol has no authentication");
         }
+        for p in &self.peers {
+            let Some(path) = p.strip_prefix("unix://") else {
+                bail!(
+                    "peers entry {p:?} must be unix:///path: keep peer transport on authenticated local sockets"
+                );
+            };
+            if path.is_empty() {
+                bail!("peers: empty unix socket path");
+            }
+            if p == &self.listen {
+                bail!("peers entry {p:?} must not equal listen");
+            }
+        }
         Ok(())
     }
 
@@ -244,7 +261,7 @@ mod tests {
 
     #[test]
     fn validation() {
-        let bad: [fn(&mut Config); 5] = [
+        let bad: [fn(&mut Config); 8] = [
             |c| {
                 c.subnet = "10.0.0.0/30".into();
                 c.slots = 2
@@ -253,6 +270,9 @@ mod tests {
             |c| c.subnet = "fd00::/64".into(),
             |c| c.slots = 0,
             |c| c.listen = "0.0.0.0:9000".into(),
+            |c| c.peers = vec!["http://bridge:9443".into()],
+            |c| c.peers = vec!["unix://".into()],
+            |c| c.peers = vec![c.listen.clone()],
         ];
         for (i, f) in bad.iter().enumerate() {
             let mut c = Config::default();
@@ -260,6 +280,11 @@ mod tests {
             assert!(c.validate().is_err(), "case {i} should fail");
         }
         Config::default().validate().unwrap();
+        let with_peers = Config {
+            peers: vec!["unix:///run/ember-peers/bridge.sock".into()],
+            ..Config::default()
+        };
+        with_peers.validate().unwrap();
     }
 
     #[test]
