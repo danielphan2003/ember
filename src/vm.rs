@@ -37,6 +37,7 @@ pub struct Spec {
     pub gateway: String,
     pub dns: Vec<String>,
     pub hostname: String,
+    pub docker: bool,
 }
 
 /// A running VM.
@@ -80,6 +81,9 @@ pub fn boot(spec: &Spec) -> Result<Machine> {
     ];
     if !spec.dns.is_empty() {
         args.push(format!("ember.dns={}", spec.dns.join(",")));
+    }
+    if spec.docker {
+        args.push("ember.docker=1".into());
     }
     let cfg = serde_json::json!({
         "boot-source": {"kernel_image_path": spec.kernel, "boot_args": args.join(" ")},

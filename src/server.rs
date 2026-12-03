@@ -110,6 +110,7 @@ struct Environment {
     vcpus: u32,
     memory_mib: u32,
     disk_gib: u32,
+    docker: bool,
     /// Original request, preserved so Start can forward to a peer if local cannot schedule.
     create_req: CreateRequest,
     /// False when this environment was already forwarded from another ember (1-hop limit).
@@ -705,6 +706,7 @@ impl Server {
             gateway: slot.host.to_string(),
             dns: cfg.dns.clone(),
             hostname: e.id.clone(),
+            docker: e.docker,
         };
         // Cloning (or copying, without reflinks) and resize2fs are disk work:
         // keep them off the async workers.
@@ -813,12 +815,14 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
         let vcpus = int_option(opts, "vcpus", cfg.vcpus, 1, 32)?;
         let memory_mib = int_option(opts, "memory_mib", cfg.memory_mib, 128, 1 << 20)?;
         let disk_gib = int_option(opts, "disk_gib", cfg.disk_gib, 1, 1024)?;
+        let docker = bool_option(opts, "docker")?;
         let e = Arc::new(Environment {
             id: id.clone(),
             image_ref,
             vcpus,
             memory_mib,
             disk_gib,
+            docker,
             create_req: req,
             allow_forward,
             no_wait,
@@ -1152,6 +1156,16 @@ fn copy_out_error(st: &State, peer: Option<&str>, s: Status) -> Status {
     match peer {
         Some(p) => Status::internal(format!("copyout (peer {p}): {s}")),
         None => Status::internal(format!("copyout: {}", Server::vm_gone(st, s))),
+    }
+}
+
+pub(crate) fn bool_option(opts: &HashMap<String, String>, key: &str) -> Result<bool, Status> {
+    match opts.get(key).filter(|v| !v.is_empty()).map(String::as_str) {
+        None | Some("0" | "false") => Ok(false),
+        Some("1" | "true") => Ok(true),
+        Some(v) => Err(Status::invalid_argument(format!(
+            "option {key}={v:?} must be true/false or 1/0"
+        ))),
     }
 }
 

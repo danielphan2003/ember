@@ -9,6 +9,7 @@ pub struct BootParams {
     pub gateway: Option<Ipv4Addr>,
     pub dns: Vec<String>,
     pub hostname: Option<String>,
+    pub docker: bool,
 }
 
 pub fn parse_cmdline(cmdline: &str) -> BootParams {
@@ -26,6 +27,7 @@ pub fn parse_cmdline(cmdline: &str) -> BootParams {
             "ember.gw" => p.gateway = v.parse().ok(),
             "ember.dns" => p.dns = v.split(',').map(String::from).collect(),
             "ember.hostname" => p.hostname = Some(v.into()),
+            "ember.docker" => p.docker = matches!(v, "1" | "true"),
             _ => {}
         }
     }
@@ -122,6 +124,78 @@ pub fn init() {
     if let Err(e) = network(&p) {
         eprintln!("ember-agent: network: {e}");
     }
+    if p.docker {
+        start_docker();
+    }
+}
+
+/// Starts `dockerd` inside the microVM when booted with `ember.docker=1`.
+fn start_docker() {
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
+    for (name, target) in [
+        ("iptables", "/usr/sbin/iptables-legacy"),
+        ("ip6tables", "/usr/sbin/ip6tables-legacy"),
+    ] {
+        if Path::new(target).exists() {
+            let _ = Command::new("update-alternatives")
+                .args(["--set", name, target])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open("/tmp/dockerd.log");
+    let (stdout, stderr) = match log {
+        Ok(f) => {
+            let f2 = f
+                .try_clone()
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+            (Stdio::from(f), f2)
+        }
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+
+    let path_env = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    if let Err(e) = Command::new("dockerd")
+        .arg("--storage-driver=overlay2")
+        .env("PATH", path_env)
+        .env("DOCKER_INSECURE_NO_IPTABLES_RAW", "1")
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+    {
+        eprintln!("ember-agent: start dockerd: {e}");
+        return;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if Path::new("/var/run/docker.sock").exists()
+            && Command::new("docker")
+                .arg("info")
+                .env("PATH", path_env)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    eprintln!("ember-agent: dockerd did not become ready within 20s (see /tmp/dockerd.log)");
 }
 
 fn write_etc(p: &BootParams) {
@@ -260,4 +334,18 @@ pub fn power_off() -> ! {
         libc::reboot(libc::RB_AUTOBOOT);
     }
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cmdline_reads_docker_flag() {
+        let p = parse_cmdline(
+            "console=ttyS0 ember.ip=172.30.0.2/30 ember.gw=172.30.0.1 ember.docker=1",
+        );
+        assert!(p.docker);
+        assert!(!parse_cmdline("console=ttyS0 ember.hostname=test").docker);
+    }
 }

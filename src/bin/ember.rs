@@ -49,25 +49,7 @@ enum Cmd {
     /// Serve the runner's plugin protocol on the configured socket.
     Serve,
     /// Boot a VM through a running `ember serve`, run one command, tear it down.
-    Run {
-        /// Image (default: default_image from the config).
-        #[arg(short, long, default_value = "")]
-        image: String,
-        #[arg(long)]
-        vcpus: Option<u32>,
-        /// Memory in MiB.
-        #[arg(long)]
-        memory: Option<u32>,
-        /// Do not print boot and timing lines.
-        #[arg(short, long)]
-        quiet: bool,
-        /// Tar archive extracted into /root/work, where the command then
-        /// runs; `-` reads it from stdin.
-        #[arg(long)]
-        input: Option<String>,
-        #[arg(trailing_var_arg = true)]
-        command: Vec<String>,
-    },
+    Run(RunArgs),
     /// Build cached root filesystems ahead of time.
     Pull { images: Vec<String> },
     /// Delete cached images unused for image_keep.
@@ -150,14 +132,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
     let cfg = Config::load(&cli.config)?;
     match cli.cmd {
         Cmd::Serve => serve(cfg).await,
-        Cmd::Run {
-            image,
-            vcpus,
-            memory,
-            quiet,
-            input,
-            command,
-        } => run(cfg, image, vcpus, memory, quiet, input, command).await,
+        Cmd::Run(args) => run(cfg, args).await,
         Cmd::Pull { images } => pull(cfg, images).await,
         Cmd::Prune => {
             let server = Server::new(cfg.clone(), AGENT)?;
@@ -321,15 +296,40 @@ async fn connect(path: &Path) -> Result<BackendPluginClient<tonic::transport::Ch
 
 /// Talks to a running `ember serve` exactly like the Forgejo runner does:
 /// Create, Start, Exec, Remove.
-async fn run(
-    cfg: Config,
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Image (default: default_image from the config).
+    #[arg(short, long, default_value = "")]
     image: String,
+    #[arg(long)]
     vcpus: Option<u32>,
+    /// Memory in MiB.
+    #[arg(long)]
     memory: Option<u32>,
+    /// Start dockerd inside the microVM.
+    #[arg(long)]
+    docker: bool,
+    /// Do not print boot and timing lines.
+    #[arg(short, long)]
     quiet: bool,
+    /// Tar archive extracted into /root/work, where the command then
+    /// runs; `-` reads it from stdin.
+    #[arg(long)]
     input: Option<String>,
-    mut command: Vec<String>,
-) -> Result<()> {
+    #[arg(trailing_var_arg = true)]
+    command: Vec<String>,
+}
+
+async fn run(cfg: Config, args: RunArgs) -> Result<()> {
+    let RunArgs {
+        image,
+        vcpus,
+        memory,
+        docker,
+        quiet,
+        input,
+        mut command,
+    } = args;
     if command.is_empty() {
         command = vec![
             "sh".into(),
@@ -346,6 +346,9 @@ async fn run(
     }
     if let Some(m) = memory {
         opts.insert("memory_mib".to_string(), m.to_string());
+    }
+    if docker {
+        opts.insert("docker".to_string(), "true".to_string());
     }
     let t0 = Instant::now();
     let id = c

@@ -425,6 +425,11 @@ impl pb::backend_plugin_server::BackendPlugin for ContainerPeer {
         }
         let cfg = &self.0.cfg;
         let opts = &req.backend_options;
+        if crate::server::bool_option(opts, "docker")? {
+            return Err(Status::failed_precondition(
+                "ember container-peer does not support docker-in-container",
+            ));
+        }
         let id = format!("ember-ctr-{}", hex::encode(rand::random::<[u8; 6]>()));
         let image_ref = [&req.image, &req.label_arg, &cfg.default_image]
             .into_iter()
