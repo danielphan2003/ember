@@ -33,6 +33,25 @@ Forgejo ◀──── forgejo-runner ──gRPC (plugin.v1alpha)──▶ embe
   Firecracker with the image's filesystem as root and `ember-agent` as init,
   and waits for the agent to answer on vsock. Exec, CopyIn and CopyOut are
   relayed to the agent unchanged. Remove kills the VM and deletes its disk.
+  If a client (`ember run` or `forgejo-runner`) dies or disconnects without
+  sending Remove, `ember serve` tears the VM down and frees its slot and
+  memory budget immediately; a persistent guest control vsock also powers the
+  VM off if the host drops the channel, and unexpected Firecracker exits
+  release slots and memory accounting right away.
+- **Host vsock cache proxy.** Optional (`cache.dir` for a built-in local
+  HTTP/WebDAV cache with LRU eviction and per-job `cache_scope`/`cache_mode`,
+  or `cache.upstream` for a credential-injecting reverse proxy to an HTTP(S)
+  or `unix://` backend). Guests connect to `$EMBER_CACHE_URL`
+  (`http://127.0.0.1:18080`) over virtio-vsock without opening host
+  networking or exposing upstream credentials.
+- **Rootless and full-init guest modes.** Optional per config or per job
+  (`init_mode: full` or `/path/to/init`, `rootless: true`, `rootless_user`).
+  Prepares shared root mount propagation, cgroup v2 controller delegation,
+  guest forwarding/inotify/userns sysctls, `/etc/subuid` + `/etc/subgid`,
+  `XDG_RUNTIME_DIR`, rootless-owned `CopyIn`, and PID 1 handoff to
+  `/sbin/init` when present in the image, enabling workloads such as Postgres
+  or Docker/Podman inside a job. Note that Firecracker's default 6.1 kernel
+  includes `ip_tables` (`iptables-legacy`) and `overlayfs`, not `nf_tables`.
 - **Network.** `ember host up` (root, once per boot) creates one tap device
   per slot, owned by the `ember` user, and one nftables table. Guests get
   IPv4 to the internet through NAT. They cannot reach the host, each other,

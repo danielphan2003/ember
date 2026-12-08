@@ -3,7 +3,7 @@
 use std::{collections::HashMap, io::Read, path::Path, time::Duration};
 
 use ember::{
-    agent::{Agent, lookup_user_in},
+    agent::{Agent, lookup_groups_in, lookup_user_in},
     pb::{
         CopyInChunk, CopyOutRequest, ExecRequest, backend_plugin_client::BackendPluginClient,
         backend_plugin_server::BackendPluginServer, data_chunk, exec_output,
@@ -18,7 +18,7 @@ async fn client(dir: &Path) -> BackendPluginClient<Channel> {
     let lis = tokio::net::UnixListener::bind(&sock).unwrap();
     tokio::spawn(
         Server::builder()
-            .add_service(BackendPluginServer::new(Agent))
+            .add_service(BackendPluginServer::new(Agent::default()))
             .serve_with_incoming(UnixListenerStream::new(lis)),
     );
     let ch = Endpoint::from_static("http://agent")
@@ -320,4 +320,14 @@ fn users() {
     );
     assert_eq!(lookup_user_in("", etc.path()).unwrap().ids, None);
     assert!(lookup_user_in("ghost", etc.path()).is_err());
+
+    std::fs::write(
+        etc.path().join("group"),
+        "root:x:0:\nstaff:x:50:node,other\ndocker:x:999:node\n",
+    )
+    .unwrap();
+    assert_eq!(
+        lookup_groups_in("node", 1000, etc.path()),
+        vec![1000, 50, 999]
+    );
 }

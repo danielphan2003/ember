@@ -128,8 +128,25 @@ pub fn clean(name: &Path) -> PathBuf {
 
 /// Extracts a tar stream under dest, creating dest if needed.
 pub fn untar(r: impl Read, dest: &Path) -> io::Result<()> {
+    untar_with_owner(r, dest, None)
+}
+
+/// Extracts a tar stream under dest. When `default_owner` is `Some((uid, gid))`,
+/// extracted entries (and newly created directories) are owned by that user and
+/// setuid/setgid bits are stripped so rootless jobs can read and edit them safely.
+pub fn untar_with_owner(
+    r: impl Read,
+    dest: &Path,
+    default_owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let dest_existed = dest.exists();
     std::fs::create_dir_all(dest)?;
     let root = Dir::open_ambient_dir(dest, ambient_authority())?;
+    if let Some((uid, gid)) = default_owner
+        && !dest_existed
+    {
+        let _ = std::os::unix::fs::fchown(&root, Some(uid), Some(gid));
+    }
     let mut ar = tar::Archive::new(r);
     for entry in ar.entries()? {
         let mut e = entry?;
@@ -138,24 +155,30 @@ pub fn untar(r: impl Read, dest: &Path) -> io::Result<()> {
         if target.as_os_str().is_empty() {
             continue;
         }
-        let mode = h.mode().unwrap_or(0o644) & 0o7777;
+        let mut mode = h.mode().unwrap_or(0o644) & 0o7777;
+        if default_owner.is_some() {
+            mode &= 0o0777;
+        }
         let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
         match h.entry_type() {
             tar::EntryType::Directory => {
-                root.create_dir_all(&target)?;
+                create_dirs_owned(&root, &target, default_owner)?;
                 root.set_permissions(
                     &target,
                     cap_std::fs::Permissions::from_std(Permissions::from_mode(mode | 0o700)),
                 )?;
-                let (uid, gid) = (h.uid().unwrap_or(0) as u32, h.gid().unwrap_or(0) as u32);
-                if uid != 0 || gid != 0 {
+                let owner = default_owner.or_else(|| {
+                    let (u, g) = (h.uid().unwrap_or(0) as u32, h.gid().unwrap_or(0) as u32);
+                    (u != 0 || g != 0).then_some((u, g))
+                });
+                if let Some((uid, gid)) = owner {
                     let d = root.open_dir(&target)?;
                     let _ = std::os::unix::fs::fchown(&d, Some(uid), Some(gid));
                 }
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 if let Some(p) = parent {
-                    root.create_dir_all(p)?;
+                    create_dirs_owned(&root, p, default_owner)?;
                 }
                 let _ = root.remove_file(&target);
                 let mut f = root.create(&target)?;
@@ -163,14 +186,17 @@ pub fn untar(r: impl Read, dest: &Path) -> io::Result<()> {
                 f.set_permissions(cap_std::fs::Permissions::from_std(Permissions::from_mode(
                     mode,
                 )))?;
-                let (uid, gid) = (h.uid().unwrap_or(0) as u32, h.gid().unwrap_or(0) as u32);
-                if uid != 0 || gid != 0 {
+                let owner = default_owner.or_else(|| {
+                    let (u, g) = (h.uid().unwrap_or(0) as u32, h.gid().unwrap_or(0) as u32);
+                    (u != 0 || g != 0).then_some((u, g))
+                });
+                if let Some((uid, gid)) = owner {
                     let _ = std::os::unix::fs::fchown(f.into_std(), Some(uid), Some(gid));
                 }
             }
             tar::EntryType::Symlink => {
                 if let Some(p) = parent {
-                    root.create_dir_all(p)?;
+                    create_dirs_owned(&root, p, default_owner)?;
                 }
                 let _ = root.remove_file(&target);
                 let link = e
@@ -187,6 +213,24 @@ pub fn untar(r: impl Read, dest: &Path) -> io::Result<()> {
                 root.hard_link(&src, &root, &target)?;
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn create_dirs_owned(root: &Dir, rel: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
+    let Some((uid, gid)) = owner else {
+        return root.create_dir_all(rel);
+    };
+    let mut cur = PathBuf::new();
+    for c in rel.components() {
+        if let Component::Normal(part) = c {
+            cur.push(part);
+            if root.open_dir(&cur).is_err() {
+                root.create_dir(&cur)?;
+                let d = root.open_dir(&cur)?;
+                let _ = std::os::unix::fs::fchown(&d, Some(uid), Some(gid));
+            }
         }
     }
     Ok(())

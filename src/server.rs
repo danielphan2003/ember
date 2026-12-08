@@ -16,7 +16,9 @@ use tonic::{Code, Request, Response, Status, Streaming, transport::Endpoint};
 use tracing::{info, warn};
 
 use crate::{
-    config::{Config, Slot},
+    authority::ConnInfo,
+    cache::{CacheMode, CacheProxy, validate_scope},
+    config::{Config, Slot, validate_init_mode, validate_rootless_user},
     image::{Image, Progress, Store},
     pb::{
         self, CapabilitiesRequest, CapabilitiesResponse, CopyInChunk, CopyInResponse, CopyOutChunk,
@@ -52,6 +54,7 @@ pub struct Server(Arc<Inner>);
 struct Inner {
     cfg: Config,
     images: Arc<Store>,
+    cache: Option<CacheProxy>,
     slot_permits: Arc<Semaphore>,
     free_slots: Mutex<Vec<Slot>>,
     mem_budget: u32,
@@ -117,6 +120,11 @@ struct Environment {
     allow_forward: bool,
     /// True when the caller wants immediate ResourceExhausted instead of waiting on slots/memory.
     no_wait: bool,
+    cache_mode: CacheMode,
+    cache_scope: String,
+    init_mode: String,
+    rootless: bool,
+    rootless_user: String,
     /// One RPC at a time per environment, as the protocol advises.
     state: Arc<tokio::sync::Mutex<State>>,
     /// Readable without `state`, so Remove can stop a VM whose agent call
@@ -126,6 +134,8 @@ struct Environment {
     /// environment even while a remote Exec is stuck holding `state`.
     remote_killer: Mutex<Option<RemoteHandle>>,
     lifetime: Mutex<Option<tokio::task::AbortHandle>>,
+    disconnect: Mutex<Option<tokio::task::AbortHandle>>,
+    exit_watch: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 #[derive(Default)]
@@ -138,6 +148,9 @@ struct State {
     slot: Option<(Slot, OwnedSemaphorePermit)>,
     reserved_mib: u32,
     machine: Option<Machine>,
+    /// Preserved console tail when `reap_exited` releases a dead VM's slot
+    /// and memory before Remove arrives.
+    exited_console: Option<String>,
     image: Option<Image>,
     /// Set when Start forwarded this environment to a peer ember.
     remote: Option<RemoteHandle>,
@@ -150,6 +163,12 @@ impl Environment {
         if let Some(k) = self.killer.lock().unwrap().as_ref() {
             k.kill();
         }
+    }
+
+    fn cache_url(&self, cache: Option<&CacheProxy>) -> Option<String> {
+        let proxy = cache?;
+        (self.cache_mode != CacheMode::Off)
+            .then(|| format!("http://127.0.0.1:{}", proxy.guest_port()))
     }
 }
 
@@ -197,6 +216,7 @@ impl Server {
             cfg.max_image_mib,
             cfg.min_free_gib,
         )?;
+        let cache = CacheProxy::from_config(&cfg.cache)?;
         let mem_budget = match cfg.memory_budget_mib {
             0 => meminfo_mib("MemTotal:")
                 .map(|t| t.saturating_sub(cfg.host_reserve_mib))
@@ -213,6 +233,7 @@ impl Server {
             committed: Mutex::new(0),
             envs: Mutex::new(HashMap::new()),
             images,
+            cache,
             host,
             cfg,
         })))
@@ -220,6 +241,21 @@ impl Server {
 
     pub fn images(&self) -> &Arc<Store> {
         &self.0.images
+    }
+
+    /// Memory currently committed to running VMs, in MiB.
+    pub fn committed_mib(&self) -> u32 {
+        *self.0.committed.lock().unwrap()
+    }
+
+    /// Free VM slots currently available.
+    pub fn available_slots(&self) -> usize {
+        self.0.slot_permits.available_permits()
+    }
+
+    /// Number of environments currently tracked.
+    pub fn env_count(&self) -> usize {
+        self.0.envs.lock().unwrap().len()
     }
 
     fn vm_dir(&self, id: &str) -> PathBuf {
@@ -309,8 +345,38 @@ impl Server {
         }
     }
 
+    /// Immediately releases a dead VM's slot and memory budget so an OOM-killed
+    /// or externally killed Firecracker process never wedges accounting until
+    /// Remove arrives. Keeps the environment and console tail for diagnostics.
+    async fn reap_exited(&self, e: &Arc<Environment>) {
+        let mut st = e.state.lock().await;
+        if st.removed {
+            return;
+        }
+        if !st.machine.as_ref().is_some_and(Machine::has_exited) {
+            return;
+        }
+        if let Some(m) = st.machine.take() {
+            st.exited_console = Some(m.console_tail(20));
+            m.destroy().await;
+        }
+        if let Some((slot, permit)) = st.slot.take() {
+            self.0.free_slots.lock().unwrap().push(slot);
+            drop(permit);
+        }
+        if st.reserved_mib > 0 {
+            *self.0.committed.lock().unwrap() -= st.reserved_mib;
+            st.reserved_mib = 0;
+        }
+        *e.killer.lock().unwrap() = None;
+        warn!(env = %e.id, "microVM exited; released slot and memory");
+    }
+
     /// Tears the environment down and forgets it.
     async fn destroy(&self, e: &Arc<Environment>) {
+        if let Some(h) = e.exit_watch.lock().unwrap().take() {
+            h.abort();
+        }
         e.kill();
         let remote = e.remote_killer.lock().unwrap().take();
         if let Some(remote) = remote {
@@ -324,6 +390,9 @@ impl Server {
         self.teardown(&mut st, &e.id).await;
         *e.killer.lock().unwrap() = None;
         if let Some(h) = e.lifetime.lock().unwrap().take() {
+            h.abort();
+        }
+        if let Some(h) = e.disconnect.lock().unwrap().take() {
             h.abort();
         }
         if self.0.envs.lock().unwrap().remove(&e.id).is_some() {
@@ -692,6 +761,23 @@ impl Server {
         }
         let slot = st.slot.as_ref().map(|(s, _)| s.clone()).expect("acquired");
         let boot_start = Instant::now();
+        let cache = self
+            .0
+            .cache
+            .as_ref()
+            .filter(|_| e.cache_mode != CacheMode::Off)
+            .map(|p| (p.clone(), e.cache_scope.clone(), e.cache_mode));
+        let rootless = if e.rootless {
+            if !e.rootless_user.is_empty() {
+                Some(e.rootless_user.clone())
+            } else if !img.user.is_empty() && img.user != "root" && img.user != "0" {
+                Some(img.user.clone())
+            } else {
+                Some(String::new())
+            }
+        } else {
+            None
+        };
         let spec = vm::Spec {
             dir: self.vm_dir(&e.id),
             firecracker: cfg.firecracker.clone(),
@@ -707,6 +793,9 @@ impl Server {
             dns: cfg.dns.clone(),
             hostname: e.id.clone(),
             docker: e.docker,
+            cache,
+            init_mode: e.init_mode.clone(),
+            rootless,
         };
         // Cloning (or copying, without reflinks) and resize2fs are disk work:
         // keep them off the async workers.
@@ -731,6 +820,14 @@ impl Server {
                 "microVM did not come up: {err:#}\n--- console (last 40 lines) ---\n{tail}"
             )));
         }
+        let mut exited = machine.exited();
+        let (server, env) = (self.clone(), e.clone());
+        let watch = tokio::spawn(async move {
+            if exited.wait_for(|&dead| dead).await.is_ok() {
+                server.reap_exited(&env).await;
+            }
+        });
+        *e.exit_watch.lock().unwrap() = Some(watch.abort_handle());
         log.line(format!(
             "microVM {} ready: {}, {} vCPU, {} MiB; booted in {} ms ({} ms total)",
             e.id,
@@ -747,6 +844,11 @@ impl Server {
 
     /// Whether the VM behind an environment has died, and why, for errors.
     fn vm_gone(st: &State, err: impl std::fmt::Display) -> String {
+        if let Some(tail) = &st.exited_console {
+            return format!(
+                "the microVM stopped (out of memory, timeout or guest crash)\n--- console (last 20 lines) ---\n{tail}"
+            );
+        }
         match &st.machine {
             Some(m) if m.has_exited() => format!(
                 "the microVM stopped (out of memory, timeout or guest crash)\n--- console (last 20 lines) ---\n{}",
@@ -791,6 +893,7 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
         &self,
         req: Request<CreateRequest>,
     ) -> Result<Response<CreateResponse>, Status> {
+        let conn = req.extensions().get::<ConnInfo>().cloned();
         let req = req.into_inner();
         if !req.services.is_empty() {
             return Err(Status::invalid_argument(
@@ -801,6 +904,46 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
         let opts = &req.backend_options;
         let allow_forward = opts.get(OPT_FORWARDED).map(String::as_str) != Some("1");
         let no_wait = opts.get(OPT_NO_WAIT).map(String::as_str) == Some("1");
+        let cache_mode = match &self.0.cache {
+            Some(proxy) => proxy
+                .resolve_mode(opts.get("cache_mode").map(String::as_str))
+                .map_err(|e| Status::invalid_argument(e.to_string()))?,
+            None => match opts.get("cache_mode").filter(|v| !v.is_empty()) {
+                None => CacheMode::Off,
+                Some(v) => match CacheMode::parse(v) {
+                    Ok(CacheMode::Off) => CacheMode::Off,
+                    Ok(_) => {
+                        return Err(Status::failed_precondition(
+                            "cache_mode requested, but server cache is not configured",
+                        ));
+                    }
+                    Err(e) => return Err(Status::invalid_argument(e.to_string())),
+                },
+            },
+        };
+        let cache_scope = match opts.get("cache_scope").filter(|v| !v.is_empty()) {
+            None => "default".to_string(),
+            Some(s) => {
+                validate_scope(s).map_err(|e| Status::invalid_argument(e.to_string()))?;
+                s.clone()
+            }
+        };
+        let init_mode = match opts.get("init_mode").filter(|v| !v.is_empty()) {
+            None => cfg.init_mode.clone(),
+            Some(m) => {
+                validate_init_mode(m).map_err(|e| Status::invalid_argument(e.to_string()))?;
+                m.clone()
+            }
+        };
+        let rootless = bool_option(opts, "rootless", cfg.rootless)?;
+        let rootless_user = match opts.get("rootless_user").filter(|v| !v.is_empty()) {
+            None => cfg.rootless_user.clone(),
+            Some(u) => {
+                validate_rootless_user(u).map_err(|e| Status::invalid_argument(e.to_string()))?;
+                u.clone()
+            }
+        };
+        let keep_on_disconnect = bool_option(opts, "keep_on_disconnect", false)?;
         let id = format!("ember-{}", hex::encode(rand::random::<[u8; 6]>()));
         let image_ref = [&req.image, &req.label_arg, &cfg.default_image]
             .into_iter()
@@ -815,7 +958,7 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
         let vcpus = int_option(opts, "vcpus", cfg.vcpus, 1, 32)?;
         let memory_mib = int_option(opts, "memory_mib", cfg.memory_mib, 128, 1 << 20)?;
         let disk_gib = int_option(opts, "disk_gib", cfg.disk_gib, 1, 1024)?;
-        let docker = bool_option(opts, "docker")?;
+        let docker = bool_option(opts, "docker", false)?;
         let e = Arc::new(Environment {
             id: id.clone(),
             image_ref,
@@ -826,10 +969,17 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
             create_req: req,
             allow_forward,
             no_wait,
+            cache_mode,
+            cache_scope,
+            init_mode,
+            rootless,
+            rootless_user,
             state: Arc::new(tokio::sync::Mutex::new(State::default())),
             killer: Mutex::new(None),
             remote_killer: Mutex::new(None),
             lifetime: Mutex::new(None),
+            disconnect: Mutex::new(None),
+            exit_watch: Mutex::new(None),
         });
         // The lifetime runs from Create, so an environment whose Remove never
         // comes (the runner restarted mid-job) still gives its slot back. The
@@ -842,6 +992,18 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
             server.destroy(&env).await;
         });
         *e.lifetime.lock().unwrap() = Some(timer.abort_handle());
+        if !keep_on_disconnect && let Some(conn) = conn {
+            let mut closed = conn.closed;
+            let (server, env) = (self.clone(), e.clone());
+            let watch = tokio::spawn(async move {
+                if closed.wait_for(|&c| c).await.is_ok() {
+                    warn!(env = %env.id, "client disconnected; removing");
+                    env.disconnect.lock().unwrap().take();
+                    server.destroy(&env).await;
+                }
+            });
+            *e.disconnect.lock().unwrap() = Some(watch.abort_handle());
+        }
         self.0.envs.lock().unwrap().insert(id.clone(), e.clone());
         info!(env = %id, image = %e.image_ref, vcpus = e.vcpus, memory_mib = e.memory_mib, "create");
         Ok(Response::new(CreateResponse {
@@ -876,7 +1038,7 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
                     .await;
                 return;
             }
-            if st.machine.is_some() || st.remote.is_some() {
+            if st.machine.is_some() || st.remote.is_some() || st.exited_console.is_some() {
                 let _ = tx
                     .send(Err(Status::failed_precondition(
                         "environment already started",
@@ -895,10 +1057,15 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
                     let env = if st.remote.is_some() {
                         st.remote_image_env.clone()
                     } else {
-                        st.image
+                        let mut env = st
+                            .image
                             .as_ref()
                             .map(|i| image_env(&i.env))
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        if let Some(url) = e.cache_url(server.0.cache.as_ref()) {
+                            env.insert("EMBER_CACHE_URL".into(), url);
+                        }
+                        env
                     };
                     let done = StartOutput {
                         output: Some(start_output::Output::StartComplete(pb::StartComplete {
@@ -963,6 +1130,9 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
             return Ok(Response::new(ReceiverStream::new(rx)));
         }
         let (Some(machine), Some(img)) = (st.machine.as_ref(), st.image.as_ref()) else {
+            if st.exited_console.is_some() {
+                return Err(Status::internal(Server::vm_gone(&st, "microVM exited")));
+            }
             return Err(Status::failed_precondition(format!(
                 "environment {:?} is not started",
                 e.id
@@ -971,7 +1141,16 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
         // The runner does not merge the image's ENV into steps, so a golang
         // image would lose /usr/local/go/bin. Layer it under the step's own.
         req.env = merge_image_env(&img.env, std::mem::take(&mut req.env));
-        if req.user.is_none() && !img.user.is_empty() {
+        if let Some(url) = e.cache_url(self.0.cache.as_ref()) {
+            req.env.entry("EMBER_CACHE_URL".into()).or_insert(url);
+        }
+        if e.rootless {
+            // In rootless mode, the guest agent owns the resolved non-root user
+            // and never allows escalating back to root.
+            if matches!(req.user.as_deref(), None | Some("" | "root" | "0")) {
+                req.user = None;
+            }
+        } else if req.user.is_none() && !img.user.is_empty() {
             req.user = Some(img.user.clone());
         }
         let mut agent = machine
@@ -1036,6 +1215,12 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
             (remote.client, Some(remote.peer))
         } else {
             let Some(machine) = st.machine.as_ref() else {
+                if st.exited_console.is_some() {
+                    return Err(Status::internal(format!(
+                        "copyin: {}",
+                        Server::vm_gone(&st, "microVM exited")
+                    )));
+                }
                 return Err(Status::failed_precondition(format!(
                     "environment {id:?} is not started"
                 )));
@@ -1105,6 +1290,12 @@ impl pb::backend_plugin_server::BackendPlugin for Server {
             (remote.client, Some(remote.peer))
         } else {
             let Some(machine) = st.machine.as_ref() else {
+                if st.exited_console.is_some() {
+                    return Err(Status::internal(format!(
+                        "copyout: {}",
+                        Server::vm_gone(&st, "microVM exited")
+                    )));
+                }
                 return Err(Status::failed_precondition(format!(
                     "environment {:?} is not started",
                     e.id
@@ -1159,10 +1350,15 @@ fn copy_out_error(st: &State, peer: Option<&str>, s: Status) -> Status {
     }
 }
 
-pub(crate) fn bool_option(opts: &HashMap<String, String>, key: &str) -> Result<bool, Status> {
-    match opts.get(key).filter(|v| !v.is_empty()).map(String::as_str) {
-        None | Some("0" | "false") => Ok(false),
-        Some("1" | "true") => Ok(true),
+pub(crate) fn bool_option(
+    opts: &HashMap<String, String>,
+    key: &str,
+    default: bool,
+) -> Result<bool, Status> {
+    match opts.get(key).map(String::as_str).filter(|v| !v.is_empty()) {
+        None => Ok(default),
+        Some("true" | "1" | "yes") => Ok(true),
+        Some("false" | "0" | "no") => Ok(false),
         Some(v) => Err(Status::invalid_argument(format!(
             "option {key}={v:?} must be true/false or 1/0"
         ))),
@@ -1778,5 +1974,138 @@ mod tests {
         let err = st.next().await.unwrap().unwrap_err();
         assert_eq!(err.code(), Code::ResourceExhausted);
         assert!(err.message().contains("slots busy"));
+    }
+
+    #[tokio::test]
+    async fn create_validates_cache_init_and_rootless_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            state_dir: dir.path().into(),
+            memory_budget_mib: 8192,
+            cache: crate::config::CacheConfig {
+                dir: Some(dir.path().join("cache")),
+                mode: "ro".into(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let s = Server::with_host(cfg, b"agent", Box::new(FakeHost)).unwrap();
+
+        // Read-only server rejects escalation to rw.
+        let err = s
+            .create(Request::new(CreateRequest {
+                backend_options: [("cache_mode".into(), "rw".into())].into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // Invalid scope, init_mode, rootless_user rejected.
+        for (k, v) in [
+            ("cache_scope", "../escape"),
+            ("init_mode", "relative/init"),
+            ("rootless_user", "root"),
+            ("rootless_user", "0"),
+            ("rootless", "maybe"),
+        ] {
+            let err = s
+                .create(Request::new(CreateRequest {
+                    backend_options: [(k.into(), v.into())].into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument, "{k}={v} should fail");
+        }
+
+        // Valid combination succeeds.
+        let resp = s
+            .create(Request::new(CreateRequest {
+                backend_options: [
+                    ("cache_mode".into(), "ro".into()),
+                    ("cache_scope".into(), "repo-1".into()),
+                    ("init_mode".into(), "full".into()),
+                    ("rootless".into(), "true".into()),
+                    ("rootless_user".into(), "postgres".into()),
+                ]
+                .into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let e = s.lookup(&resp.environment_id).unwrap();
+        assert_eq!(e.cache_mode, CacheMode::Ro);
+        assert_eq!(e.cache_scope, "repo-1");
+        assert_eq!(e.init_mode, "full");
+        assert!(e.rootless);
+        assert_eq!(e.rootless_user, "postgres");
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_removes_environment_unless_kept() {
+        use hyper_util::rt::TokioIo;
+        use pb::backend_plugin_client::BackendPluginClient;
+        use pb::backend_plugin_server::BackendPluginServer;
+        use tokio_stream::wrappers::UnixListenerStream;
+        use tonic::transport::Endpoint;
+
+        let (s, dir) = server();
+        let sock = dir.path().join("ember.sock");
+        let lis = tokio::net::UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(BackendPluginServer::new(s.clone()))
+                .serve_with_incoming(
+                    UnixListenerStream::new(lis).map(|c| c.map(crate::authority::wrap)),
+                ),
+        );
+
+        let connect = |sock: PathBuf| async move {
+            let ch = Endpoint::from_static("http://ember")
+                .connect_with_connector(tower::service_fn(move |_| {
+                    let sock = sock.clone();
+                    async move {
+                        tokio::net::UnixStream::connect(sock)
+                            .await
+                            .map(TokioIo::new)
+                    }
+                }))
+                .await
+                .unwrap();
+            BackendPluginClient::new(ch)
+        };
+
+        // Default: dropping the client tears down the environment.
+        let mut c1 = connect(sock.clone()).await;
+        c1.create(CreateRequest::default()).await.unwrap();
+        assert_eq!(s.env_count(), 1);
+        drop(c1);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while s.env_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(s.env_count(), 0, "environment leaked after client drop");
+
+        // keep_on_disconnect=true preserves the environment after client drop.
+        let mut c2 = connect(sock.clone()).await;
+        let id = c2
+            .create(CreateRequest {
+                backend_options: [("keep_on_disconnect".into(), "true".into())].into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .environment_id;
+        drop(c2);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(s.env_count(), 1);
+        s.remove(Request::new(RemoveRequest { environment_id: id }))
+            .await
+            .unwrap();
+        assert_eq!(s.env_count(), 0);
+        srv.abort();
     }
 }

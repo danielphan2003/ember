@@ -425,7 +425,7 @@ impl pb::backend_plugin_server::BackendPlugin for ContainerPeer {
         }
         let cfg = &self.0.cfg;
         let opts = &req.backend_options;
-        if crate::server::bool_option(opts, "docker")? {
+        if crate::server::bool_option(opts, "docker", false)? {
             return Err(Status::failed_precondition(
                 "ember container-peer does not support docker-in-container",
             ));

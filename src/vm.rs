@@ -20,7 +20,11 @@ use tokio::{
 };
 use tonic::transport::{Channel, Endpoint};
 
-use crate::{AGENT_PORT, pb::backend_plugin_client::BackendPluginClient};
+use crate::{
+    AGENT_PORT, CONTROL_PORT,
+    cache::{CacheMode, CacheProxy, ListenerGuard},
+    pb::backend_plugin_client::BackendPluginClient,
+};
 
 /// Describes one VM.
 pub struct Spec {
@@ -38,6 +42,12 @@ pub struct Spec {
     pub dns: Vec<String>,
     pub hostname: String,
     pub docker: bool,
+    /// Host-side vsock cache proxy settings for this VM, if enabled.
+    pub cache: Option<(CacheProxy, String, CacheMode)>,
+    /// Guest init mode: "agent", "full", or an absolute init path.
+    pub init_mode: String,
+    /// When `Some`, boot in rootless mode using this user (or empty string for auto).
+    pub rootless: Option<String>,
 }
 
 /// A running VM.
@@ -47,6 +57,8 @@ pub struct Machine {
     exited: watch::Receiver<bool>,
     console: Arc<Mutex<Ring>>,
     pub agent: Option<BackendPluginClient<Channel>>,
+    control: Option<UnixStream>,
+    _cache: Option<ListenerGuard>,
 }
 
 impl Spec {
@@ -62,6 +74,17 @@ pub fn boot(spec: &Spec) -> Result<Machine> {
     let rootfs = spec.dir.join("rootfs.ext4");
     clone_file(&spec.base_rootfs, &rootfs).context("clone rootfs")?;
     grow(&rootfs, spec.disk_bytes)?;
+
+    // Bind the host-side vsock cache listener before Firecracker boots so
+    // early guest connections never race it.
+    let mut cache_guard = None;
+    let mut cache_guest_port = None;
+    if let Some((proxy, scope, mode)) = &spec.cache
+        && *mode != CacheMode::Off
+    {
+        cache_guard = proxy.bind_vm(&spec.vsock_path(), scope.clone(), *mode)?;
+        cache_guest_port = Some(proxy.guest_port());
+    }
 
     let mut args = vec![
         "console=ttyS0".to_string(),
@@ -84,6 +107,19 @@ pub fn boot(spec: &Spec) -> Result<Machine> {
     }
     if spec.docker {
         args.push("ember.docker=1".into());
+    }
+    if let Some(port) = cache_guest_port {
+        args.push(format!("ember.cache_port={port}"));
+    }
+    if !spec.init_mode.is_empty() && spec.init_mode != "agent" {
+        args.push(format!("ember.init={}", spec.init_mode));
+    }
+    if let Some(user) = &spec.rootless {
+        if user.is_empty() {
+            args.push("ember.rootless=1".into());
+        } else {
+            args.push(format!("ember.rootless={user}"));
+        }
     }
     let cfg = serde_json::json!({
         "boot-source": {"kernel_image_path": spec.kernel, "boot_args": args.join(" ")},
@@ -163,6 +199,8 @@ pub fn boot(spec: &Spec) -> Result<Machine> {
         exited,
         console,
         agent: None,
+        control: None,
+        _cache: cache_guard,
     })
 }
 
@@ -201,9 +239,13 @@ impl Machine {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let uds_agent = uds.clone();
         let channel = Endpoint::from_static("http://agent")
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .keep_alive_while_idle(true)
             .connect_with_connector(tower::service_fn(move |_| {
-                let uds = uds.clone();
+                let uds = uds_agent.clone();
                 async move { dial_vsock(&uds, AGENT_PORT).await.map(TokioIo::new) }
             }))
             .await?;
@@ -211,6 +253,13 @@ impl Machine {
         client
             .capabilities(crate::pb::CapabilitiesRequest {})
             .await?;
+        // Hold a persistent control stream to the guest: dropping it (on
+        // destroy, client disconnect, or host crash) triggers guest poweroff.
+        let control = tokio::time::timeout(Duration::from_secs(5), dial_vsock(&uds, CONTROL_PORT))
+            .await
+            .map_err(|_| anyhow!("control channel timed out"))?
+            .context("dial guest control channel")?;
+        self.control = Some(control);
         self.agent = Some(client);
         Ok(())
     }
@@ -222,6 +271,12 @@ impl Machine {
     /// Resolves when the Firecracker process has ended.
     pub fn exited(&self) -> watch::Receiver<bool> {
         self.exited.clone()
+    }
+
+    /// Drops the guest control channel without SIGKILLing Firecracker (used
+    /// in tests to verify guest self-teardown on host disconnect).
+    pub fn drop_control(&mut self) {
+        self.control = None;
     }
 
     /// Stops the VM at once; destroy still has to clean up.
@@ -244,6 +299,8 @@ impl Machine {
     /// Kills the VM, waits briefly for it, and removes its directory.
     pub async fn destroy(mut self) {
         self.agent = None;
+        self.control = None;
+        self._cache = None;
         self.kill();
         let mut exited = self.exited.clone();
         let _ = tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|e| *e)).await;

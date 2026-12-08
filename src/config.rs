@@ -48,6 +48,137 @@ pub struct Config {
     pub memory_budget_mib: u32,
     /// No VM starts while state_dir has less free space.
     pub min_free_gib: u64,
+    /// Host-side vsock HTTP cache proxy (disabled by default).
+    pub cache: CacheConfig,
+    /// Default guest init mode: "agent" (fast PID 1 agent) or "full" (prepares
+    /// mount propagation, cgroupv2 delegation, forwarding and execs /sbin/init
+    /// when present in the image, for Docker or Postgres workloads).
+    pub init_mode: String,
+    /// Run jobs in rootless guest mode by default (non-root user, XDG_RUNTIME_DIR,
+    /// subuid/subgid and delegated cgroupv2 subtree).
+    pub rootless: bool,
+    /// Default username or uid for rootless mode when the image has no non-root USER.
+    pub rootless_user: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Local on-disk cache directory (mutually exclusive with `upstream`).
+    pub dir: Option<PathBuf>,
+    /// Maximum size of the local cache in MiB (LRU eviction by mtime).
+    pub max_size_mib: u64,
+    /// Maximum single object size in MiB.
+    pub max_object_mib: u64,
+    /// Upstream HTTP(S) base URL or `unix:///path` socket (mutually exclusive with `dir`).
+    pub upstream: String,
+    /// Header name injected on the host when `auth_token_file` is set.
+    pub auth_header: String,
+    /// Optional prefix before the token (e.g. "Bearer", "Basic", or "" for raw).
+    pub auth_scheme: String,
+    /// Path to host-only credential file injected into upstream requests.
+    pub auth_token_file: Option<PathBuf>,
+    /// Loopback TCP port inside guests (`EMBER_CACHE_URL=http://127.0.0.1:<port>`).
+    pub guest_port: u16,
+    /// Default cache access mode for VMs: "rw" or "ro".
+    pub mode: String,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            max_size_mib: 4096,
+            max_object_mib: 512,
+            upstream: String::new(),
+            auth_header: "Authorization".into(),
+            auth_scheme: "Bearer".into(),
+            auth_token_file: None,
+            guest_port: 18080,
+            mode: "rw".into(),
+        }
+    }
+}
+
+impl CacheConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.dir.is_some() || !self.upstream.trim().is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.dir.is_some() && !self.upstream.trim().is_empty() {
+            bail!("cache: set either dir or upstream, not both");
+        }
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        if self.guest_port == 0 {
+            bail!("cache.guest_port must be 1-65535");
+        }
+        if self.max_size_mib == 0 || self.max_object_mib == 0 {
+            bail!("cache.max_size_mib and cache.max_object_mib must be positive");
+        }
+        match self.mode.as_str() {
+            "rw" | "ro" => {}
+            other => bail!("cache.mode {other:?} must be \"rw\" or \"ro\""),
+        }
+        if !self.upstream.trim().is_empty() {
+            let u = self.upstream.trim();
+            if let Some(sock) = u.strip_prefix("unix://") {
+                if sock.is_empty() {
+                    bail!("cache.upstream: empty unix socket path");
+                }
+            } else {
+                let parsed = url::Url::parse(u).with_context(|| format!("cache.upstream {u:?}"))?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    bail!("cache.upstream {u:?} must be http://, https://, or unix://");
+                }
+            }
+        }
+        if self.auth_token_file.is_some() {
+            if self.upstream.trim().is_empty() {
+                bail!("cache.auth_token_file requires cache.upstream");
+            }
+            if http::header::HeaderName::from_bytes(self.auth_header.as_bytes()).is_err() {
+                bail!(
+                    "cache.auth_header {:?} is not a valid HTTP header name",
+                    self.auth_header
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates guest init mode: "agent", "full", or an absolute binary path.
+pub fn validate_init_mode(mode: &str) -> Result<()> {
+    match mode {
+        "agent" | "full" => Ok(()),
+        p if p.starts_with('/')
+            && p.len() > 1
+            && !p.bytes().any(|b| b.is_ascii_whitespace() || b == 0) =>
+        {
+            Ok(())
+        }
+        other => bail!("init_mode {other:?} must be \"agent\", \"full\", or an absolute path"),
+    }
+}
+
+/// Validates a rootless guest user specifier (username or non-zero uid, optional `:group`).
+pub fn validate_rootless_user(spec: &str) -> Result<()> {
+    if spec.is_empty()
+        || spec.len() > 64
+        || !spec
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        bail!("rootless_user {spec:?} contains invalid characters");
+    }
+    let user = spec.split_once(':').map_or(spec, |(u, _)| u);
+    if user.is_empty() || user == "root" || user == "0" {
+        bail!("rootless_user {spec:?} must be a non-root user");
+    }
+    Ok(())
 }
 
 impl Default for Config {
@@ -73,6 +204,10 @@ impl Default for Config {
             host_reserve_mib: 1024,
             memory_budget_mib: 0,
             min_free_gib: 20,
+            cache: CacheConfig::default(),
+            init_mode: "agent".into(),
+            rootless: false,
+            rootless_user: String::new(),
         }
     }
 }
@@ -142,6 +277,16 @@ impl Config {
                 *p = cwd.join(&*p);
             }
         }
+        if let Some(p) = &mut c.cache.dir
+            && p.is_relative()
+        {
+            *p = cwd.join(&*p);
+        }
+        if let Some(p) = &mut c.cache.auth_token_file
+            && p.is_relative()
+        {
+            *p = cwd.join(&*p);
+        }
         c.validate()?;
         Ok(c)
     }
@@ -196,6 +341,11 @@ impl Config {
             if p == &self.listen {
                 bail!("peers entry {p:?} must not equal listen");
             }
+        }
+        self.cache.validate()?;
+        validate_init_mode(&self.init_mode)?;
+        if !self.rootless_user.is_empty() {
+            validate_rootless_user(&self.rootless_user)?;
         }
         Ok(())
     }
