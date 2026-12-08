@@ -47,7 +47,7 @@ use tracing::warn;
 use crate::{CACHE_PORT, config::CacheConfig};
 
 /// Maximum concurrent cache HTTP connections per VM.
-const MAX_CONNS_PER_VM: usize = 32;
+const MAX_CONNS_PER_VM: usize = 128;
 /// Streaming read/write chunk size.
 const CHUNK_SIZE: usize = 64 << 10;
 
@@ -277,6 +277,7 @@ impl CacheProxy {
                         async move { Ok::<_, Infallible>(handle_request(inner, scope, mode, req).await) }
                     });
                     if let Err(e) = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
                         .max_buf_size(64 << 10)
                         .serve_connection(io, svc)
                         .await
